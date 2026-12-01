@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import duckdb
@@ -107,19 +108,18 @@ def _row_groups(con, url: str, since: int) -> list[tuple[str, int, int, int]]:
 
 def base_chunks(con, lake_manifest: dict, since: int) -> list[tuple[str, int, int, int]]:
     """Row groups of the base and residual files with start times >= since, sorted by earliest start."""
-    files = lake_manifest["tables"]["match_player"]["files"]
-    chunks, stale = [], 0
-    # base files are split by match ID, so walk from the newest until two in a row predate the window
-    for f in sorted((f for f in files if f["kind"] == "base"), key=lambda f: -f["partition"]):
-        found = _row_groups(con, file_url(lake_manifest, f), since)
-        chunks += found
-        stale = 0 if found else stale + 1
-        if stale == 2:
-            break
-    # residual files hold rows not yet merged into a base file
-    for f in files:
-        if f["kind"] == "residual" and f["hi"] >= since:
-            chunks += _row_groups(con, file_url(lake_manifest, f), since)
+    files = [f for f in lake_manifest["tables"]["match_player"]["files"]
+             # the manifest gives each base file's newest start time
+             if (f["kind"] == "base" and f.get("max_start_time", since) >= since)
+             # residual files hold rows not yet merged into a base file
+             or (f["kind"] == "residual" and f["hi"] >= since)]
+
+    def read(f):
+        return _row_groups(con.cursor(), file_url(lake_manifest, f), since)
+
+    # each footer is a separate slow request, so read them in parallel
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        chunks = [chunk for found in pool.map(read, files) for chunk in found]
     return sorted(chunks, key=lambda c: c[3])
 
 

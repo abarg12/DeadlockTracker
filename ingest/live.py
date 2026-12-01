@@ -103,6 +103,11 @@ def insert_records(cur, records: list) -> int:
 def backfill(conn, con, lake_manifest: dict, since: int, cfg: dict, known: tuple) -> tuple[int, int]:
     """Loads a sample of every match since `since` from the base files, committing chunk by chunk.
     Returns (matches added, oldest build time of the files read)."""
+    # done = 0 with no total tells the pages a backfill is being prepared
+    with conn.cursor() as cur:
+        cur.execute("UPDATE optimized.ingest_state SET backfill_done = 0, backfill_total = NULL")
+    conn.commit()
+    log.info("scanning the data lake for the last %s days of matches", cfg["keep_days"])
     chunks = lake.base_chunks(con, lake_manifest, since)
     built = {lake.file_url(lake_manifest, f): f["hi"] for f in lake_manifest["tables"]["match_player"]["files"]}
     log.info("backfilling the last %s days from %d data lake chunks", cfg["keep_days"], len(chunks))

@@ -13,15 +13,15 @@ def _load_progress(status: dict | None) -> float | None:
     if status is None:
         return 0.0
     done, total = status.get("backfill_done"), status.get("backfill_total")
-    if pd.isna(total) or not total:
-        # no backfill recorded yet: still loading only if the first run hasn't finished
-        return 0.0 if pd.isna(status.get("last_run_at")) else None
+    if pd.isna(total):
+        # done without a total: a backfill is being prepared. Neither: loading only if no run has finished
+        return 0.0 if not pd.isna(done) or pd.isna(status.get("last_run_at")) else None
     return None if done >= total else float(done) / float(total)
 
 
 @st.fragment(run_every="10s")
 def _loading_banner(version: int) -> None:
-    """Progress bar that reruns the page whenever the ingest commits new data."""
+    """Reruns the page whenever the ingest commits new data; shows progress during a backfill."""
     if data_version() != version:
         st.rerun(scope="app")
     progress = _load_progress(ingest_status())
@@ -32,8 +32,8 @@ def _loading_banner(version: int) -> None:
 
 def require_data() -> None:
     """Shows load progress while the first ingest runs, and stops the page until some matches exist."""
-    if _load_progress(ingest_status()) is not None:
-        _loading_banner(data_version())
+    # always poll: after time off, the page can load before the ingest has started a backfill
+    _loading_banner(data_version())
     if newest_match_time() is None:
         st.info("The first matches will appear here within a minute or two.", icon=":material/hourglass_top:")
         st.stop()
@@ -69,5 +69,5 @@ def match_mode_filter() -> str:
 def data_through_caption() -> None:
     newest = newest_match_time().astimezone(dt.timezone.utc)
     updated = last_ingest_time()
-    note = f", updated {updated.astimezone(dt.timezone.utc):%H:%M} UTC" if updated else ", first load in progress"
+    note = f", updated {updated.astimezone(dt.timezone.utc):%b %d %H:%M} UTC" if updated else ", first load in progress"
     st.caption(f"Data through {newest:%b %d, %Y %H:%M} UTC{note}. New matches are added automatically.")
