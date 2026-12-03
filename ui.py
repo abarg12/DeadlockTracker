@@ -1,6 +1,9 @@
 """Filter controls and loading status shared by the stats pages."""
 
 import datetime as dt
+import math
+
+import altair as alt
 import pandas as pd
 import streamlit as st
 from db.queries import data_version, ingest_status, last_ingest_time, match_modes, newest_match_time, window_start
@@ -71,3 +74,21 @@ def data_through_caption() -> None:
     updated = last_ingest_time()
     note = f", updated {updated.astimezone(dt.timezone.utc):%b %d %H:%M} UTC" if updated else ", first load in progress"
     st.caption(f"Data through {newest:%b %d, %Y %H:%M} UTC{note}. New matches are added automatically.")
+
+
+def win_rate_chart(df: pd.DataFrame, label: str, height: int | None = None) -> None:
+    """Horizontal bars drawn out from 50%, on an axis zoomed to the data (at least 40-60%)."""
+    # widen in 5-point steps past the default ±10 points so outliers still fit
+    spread = max(0.10, math.ceil((df["win_rate"] - 0.5).abs().max() / 0.05) * 0.05)
+    x = alt.X("win_rate:Q", title="Win rate", scale=alt.Scale(domain=[0.5 - spread, 0.5 + spread]),
+              axis=alt.Axis(format=".0%"))
+    bars = alt.Chart(df).mark_bar().encode(
+        x=x,
+        x2=alt.datum(0.5),
+        y=alt.Y("name:N", title=None, sort=alt.EncodingSortField("win_rate", order="descending")),
+        color=alt.condition(alt.datum.win_rate >= 0.5, alt.value("#3fa66b"), alt.value("#d9534f")),
+        tooltip=[alt.Tooltip("name:N", title=label), alt.Tooltip("win_rate:Q", title="Win rate", format=".1%"),
+                 alt.Tooltip("games:Q", title="Games", format=",")],
+    )
+    even = alt.Chart().mark_rule(strokeDash=[4, 4], opacity=0.6).encode(x=alt.datum(0.5))
+    st.altair_chart(bars + even, height=height or "content")

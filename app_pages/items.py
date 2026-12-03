@@ -1,7 +1,7 @@
 import streamlit as st
 
 from db.queries import item_win_rates
-from ui import data_through_caption, match_mode_filter, require_data, window_filter
+from ui import data_through_caption, match_mode_filter, require_data, win_rate_chart, window_filter
 
 require_data()
 
@@ -23,7 +23,7 @@ if shown.empty:
 with st.container(border=True):
     st.subheader("Highest win rate items")
     top = shown.nlargest(15, "win_rate")
-    st.bar_chart(top, x="name", y="win_rate", horizontal=True, sort="-win_rate", x_label="Win rate", y_label="")
+    win_rate_chart(top, "Item")
 
 st.dataframe(
     shown,

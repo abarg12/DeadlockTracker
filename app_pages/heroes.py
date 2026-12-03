@@ -1,7 +1,7 @@
 import streamlit as st
 
 from db.queries import hero_win_rates
-from ui import data_through_caption, match_mode_filter, require_data, window_filter
+from ui import data_through_caption, match_mode_filter, require_data, win_rate_chart, window_filter
 
 require_data()
 
@@ -29,8 +29,7 @@ with st.container(horizontal=True):
 
 with st.container(border=True):
     st.subheader("Win rate by hero")
-    st.bar_chart(shown, x="name", y="win_rate", horizontal=True, sort="-win_rate", x_label="Win rate",
-                 y_label="", height=max(300, 22 * len(shown)))
+    win_rate_chart(shown, "Hero", height=max(300, 22 * len(shown)))
 
 st.dataframe(
     shown,
