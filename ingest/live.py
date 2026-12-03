@@ -24,6 +24,7 @@ STOP = threading.Event()  # set on app shutdown; checked between units of work
 LOCK_ID = 501  # advisory lock so two app instances never ingest at once
 SCHEMA_VERSION = "deadlock-tracker v3"  # must match the COMMENT ON SCHEMA in sql/optimized.sql
 DEFAULTS = {"sample_percent": 3.0, "keep_days": 7, "interval_minutes": 15}
+REFRESH_SECONDS = 30  # how often to refresh the hero and item views while loading
 NAME_CACHE = ROOT / "data" / "lake_cache"  # local copy of the Steam display names, replaced daily
 
 
@@ -100,6 +101,12 @@ def insert_records(cur, records: list) -> int:
     return len(new)
 
 
+def pending_deltas(lake_manifest: dict, last_hi: int) -> list[dict]:
+    """Hourly files with rows newer than last_hi, oldest first."""
+    files = lake_manifest["tables"]["match_player"]["files"]
+    return sorted((f for f in files if f["kind"] == "delta" and f["hi"] > last_hi), key=lambda f: f["lo"])
+
+
 def backfill(conn, con, lake_manifest: dict, since: int, cfg: dict, known: tuple) -> tuple[int, int]:
     """Loads a sample of every match since `since` from the base files, committing chunk by chunk.
     Returns (matches added, oldest build time of the files read)."""
@@ -111,8 +118,11 @@ def backfill(conn, con, lake_manifest: dict, since: int, cfg: dict, known: tuple
     chunks = lake.base_chunks(con, lake_manifest, since)
     built = {lake.file_url(lake_manifest, f): f["hi"] for f in lake_manifest["tables"]["match_player"]["files"]}
     log.info("backfilling the last %s days from %d data lake chunks", cfg["keep_days"], len(chunks))
+    last_hi = min((built[c[0]] for c in chunks), default=int(time.time()))
     with conn.cursor() as cur:
-        cur.execute("UPDATE optimized.ingest_state SET backfill_done = 0, backfill_total = %s", (len(chunks),))
+        # the progress also counts the hourly files read next, plus 1 for the player names and cleanup
+        total = len(chunks) + len(pending_deltas(lake_manifest, last_hi)) + 1
+        cur.execute("UPDATE optimized.ingest_state SET backfill_done = 0, backfill_total = %s", (total,))
     conn.commit()
     dropped, added, refreshed_at = Counter(), 0, time.monotonic()
 
@@ -130,8 +140,8 @@ def backfill(conn, con, lake_manifest: dict, since: int, cfg: dict, known: tuple
                 break
             with conn.cursor() as cur:
                 added += insert_records(cur, list(lake.match_records(future.result(), *known, dropped)))
-                # refresh the views every 30 s so the hero and item pages fill in too
-                if time.monotonic() - refreshed_at > 30 or done == len(chunks):
+                # refresh the views as data arrives so the hero and item pages fill in too
+                if time.monotonic() - refreshed_at > REFRESH_SECONDS or done == len(chunks):
                     cur.execute("SELECT optimized.refresh_stats()")
                     refreshed_at = time.monotonic()
                 cur.execute("UPDATE optimized.ingest_state SET backfill_done = %s, data_version = data_version + 1",
@@ -139,7 +149,7 @@ def backfill(conn, con, lake_manifest: dict, since: int, cfg: dict, known: tuple
             conn.commit()
             if done % 10 == 0 or done == len(chunks):
                 log.info("backfill: %d/%d chunks, %d matches added", done, len(chunks), added)
-    return added, min((built[c[0]] for c in chunks), default=int(time.time()))
+    return added, last_hi
 
 
 def refresh_player_names(conn, con, lake_manifest: dict) -> int:
@@ -188,26 +198,37 @@ def run_once() -> None:
         files = lake_manifest["tables"]["match_player"]["files"]
         since = int(time.time() - cfg["keep_days"] * 86400)
         deltas = sorted((f for f in files if f["kind"] == "delta"), key=lambda f: f["lo"])
-        added = 0
+        added, did_backfill = 0, False
 
         # hourly delta files hold each hour's new rows; if ours are older than the oldest one kept, backfill
         if last_hi is None or not deltas or last_hi < deltas[0]["lo"]:
             # files contain rows up to their build time; deltas after the oldest build fill the rest
             backfilled, last_hi = backfill(conn, con, lake_manifest, since, cfg, known)
             added += backfilled
+            did_backfill = True
             if STOP.is_set():
                 return
 
-        for f in deltas:
+        pending, refreshed_at = pending_deltas(lake_manifest, last_hi), time.monotonic()
+        if not did_backfill and len(pending) > 2:  # catching up; routine runs read a file or two without a progress bar
+            with conn.cursor() as cur:
+                cur.execute("UPDATE optimized.ingest_state SET backfill_done = 0, backfill_total = %s",
+                            (len(pending) + 1,))
+            conn.commit()
+
+        for done, f in enumerate(pending, start=1):
             if STOP.is_set():
                 return
-            if f["hi"] <= last_hi:
-                continue
             rows = lake.read_rows(con, lake.file_url(lake_manifest, f), since, sample_percent=cfg["sample_percent"])
             with conn.cursor() as cur:
                 added += insert_records(cur, list(lake.match_records(rows, *known, Counter())))
-                cur.execute("UPDATE optimized.ingest_state SET last_delta_hi = %s, data_version = data_version + 1",
-                            (f["hi"],))
+                # the last file always refreshes the views in its own commit, so a run that quits
+                # partway leaves files pending and the next run brings the views up to date
+                if time.monotonic() - refreshed_at > REFRESH_SECONDS or done == len(pending):
+                    cur.execute("SELECT optimized.refresh_stats()")
+                    refreshed_at = time.monotonic()
+                cur.execute("""UPDATE optimized.ingest_state SET last_delta_hi = %s, data_version = data_version + 1,
+                               backfill_done = LEAST(backfill_done + 1, backfill_total)""", (f["hi"],))
             conn.commit()
             last_hi = f["hi"]
 
@@ -222,7 +243,8 @@ def run_once() -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT optimized.drop_old_partitions(make_interval(days => %s))", (int(cfg["keep_days"]),))
             dropped = cur.fetchone()[0]
-            cur.execute("UPDATE optimized.ingest_state SET last_delta_hi = %s, last_run_at = now()", (last_hi,))
+            cur.execute("""UPDATE optimized.ingest_state SET last_delta_hi = %s, last_run_at = now(),
+                           backfill_done = backfill_total""", (last_hi,))
             if added or dropped:
                 cur.execute("SELECT optimized.refresh_stats()")
                 cur.execute("UPDATE optimized.ingest_state SET data_version = data_version + 1")

@@ -26,7 +26,7 @@ def _loading_banner(version: int) -> None:
         st.rerun(scope="app")
     progress = _load_progress(ingest_status())
     if progress is not None:
-        st.progress(progress, text=f"Loading the past week of matches: {progress:.0%}. "
+        st.progress(progress, text=f"Loading the past week of matches: {int(progress * 100)}%. "
                                    "This page updates on its own as data arrives.")
 
 
